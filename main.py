@@ -3,13 +3,16 @@ from concurrent.futures import ThreadPoolExecutor
 import asyncio
 import base64
 import io as _io
+import logging
 import os
+import tempfile
+import time
 import uuid
 
 import fitz
 import httpx
 import pytesseract
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -17,6 +20,18 @@ from langdetect import detect, LangDetectException
 from PIL import Image
 from pydantic import BaseModel
 from sarvamai import SarvamAI
+
+
+# ══════════════════════════════════════════════════════════════════════
+# LOGGING
+# ══════════════════════════════════════════════════════════════════════
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("pdf_extractor")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -56,7 +71,7 @@ CHUNK_CHARS = 800
 
 
 # ══════════════════════════════════════════════════════════════════════
-# MODELS  (defined before routes so Swagger picks them up correctly)
+# MODELS
 # ══════════════════════════════════════════════════════════════════════
 
 class TranslationRequest(BaseModel):
@@ -106,6 +121,8 @@ async def lifespan(app: FastAPI):
     """Initialize and tear down global clients."""
     global http_client, sarvam_translate_client, sarvam_tts_client
 
+    logger.info("Starting up — initializing clients...")
+
     http_client = httpx.AsyncClient(
         limits=httpx.Limits(
             max_keepalive_connections=20,
@@ -117,12 +134,13 @@ async def lifespan(app: FastAPI):
     sarvam_translate_client = SarvamAI(api_subscription_key=SARVAM_TRANSLATE_KEY)
     sarvam_tts_client       = SarvamAI(api_subscription_key=SARVAM_TTS_KEY)
 
-    print("✅ Clients initialized")
+    logger.info("✅ All clients initialized successfully")
     yield
 
+    logger.info("Shutting down — closing clients...")
     if http_client:
         await http_client.aclose()
-    print("✅ Clients closed")
+    logger.info("✅ Clients closed")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -138,6 +156,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+
+# ── Request/response logging middleware ─────────────────────────────
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    start = time.perf_counter()
+    logger.info("→ %s %s", request.method, request.url.path)
+    response = await call_next(request)
+    elapsed = (time.perf_counter() - start) * 1000
+    logger.info("← %s %s | %d | %.1fms",
+                request.method, request.url.path,
+                response.status_code, elapsed)
+    return response
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -189,8 +220,10 @@ async def extract_pdf(
     target_language: str = Form("hi"),
 ):
     """Extract text from a PDF. Falls back to OCR if no selectable text found."""
+    logger.info("extract | file=%s target_lang=%s", file.filename, target_language)
 
     if target_language not in INDIAN_LANGUAGES:
+        logger.warning("extract | unsupported language: %s", target_language)
         raise HTTPException(
             status_code=400,
             detail=(
@@ -199,13 +232,16 @@ async def extract_pdf(
             ),
         )
     if not file.filename.lower().endswith(".pdf"):
+        logger.warning("extract | non-PDF file uploaded: %s", file.filename)
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
 
     contents = await file.read()
+    logger.info("extract | file size: %.1f KB", len(contents) / 1024)
 
     try:
         doc = fitz.open(stream=contents, filetype="pdf")
     except Exception:
+        logger.error("extract | failed to open PDF: %s", file.filename)
         raise HTTPException(status_code=422, detail="Could not open PDF file.")
 
     try:
@@ -216,6 +252,7 @@ async def extract_pdf(
 
         # Step 2: fall back to OCR
         if not full_text.strip():
+            logger.info("extract | no text layer found, falling back to OCR")
             extraction_method = "ocr"
             page_data_list    = [(i, contents) for i in range(len(doc))]
             loop              = asyncio.get_event_loop()
@@ -229,10 +266,12 @@ async def extract_pdf(
             full_text = "\n\n".join(text for _, text in ocr_results if text)
 
         if not full_text.strip():
+            logger.error("extract | no text extracted even after OCR: %s", file.filename)
             raise HTTPException(status_code=422, detail="Could not extract text even with OCR.")
 
-        # Step 3: detect language
         detected_language = detect_language(full_text[:2000])
+        logger.info("extract | done | pages=%d chars=%d method=%s detected_lang=%s",
+                    len(doc), len(full_text), extraction_method, detected_language)
 
         return {
             "filename":               file.filename,
@@ -260,15 +299,19 @@ async def extract_pdf(
 @app.post("/translate")
 async def translate_text(data: TranslationRequest):
     """Translate text to an Indian language using Sarvam AI."""
+    logger.info("translate | src=%s tgt=%s chars=%d",
+                data.source_language, data.target_language, len(data.text))
 
     if not data.text.strip():
         raise HTTPException(status_code=400, detail="Input text cannot be empty.")
     if data.source_language not in TRANSLATION_LANGUAGES:
+        logger.warning("translate | unsupported source lang: %s", data.source_language)
         raise HTTPException(
             status_code=400,
             detail=f"Unsupported source language '{data.source_language}'. Valid: {sorted(TRANSLATION_LANGUAGES)}",
         )
     if data.target_language not in TRANSLATION_LANGUAGES:
+        logger.warning("translate | unsupported target lang: %s", data.target_language)
         raise HTTPException(
             status_code=400,
             detail=f"Unsupported target language '{data.target_language}'. Valid: {sorted(TRANSLATION_LANGUAGES)}",
@@ -276,9 +319,11 @@ async def translate_text(data: TranslationRequest):
     if sarvam_translate_client is None:
         raise HTTPException(status_code=503, detail="Translation client not initialized.")
 
+    chunks = chunk_text(data.text)
+    logger.info("translate | split into %d chunk(s)", len(chunks))
     translated_chunks: list[str] = []
 
-    for chunk in chunk_text(data.text):
+    for i, chunk in enumerate(chunks):
         try:
             response = sarvam_translate_client.text.translate(
                 input=chunk,
@@ -289,9 +334,12 @@ async def translate_text(data: TranslationRequest):
                 numerals_format="native",
             )
             translated_chunks.append(response.translated_text)
+            logger.info("translate | chunk %d/%d done", i + 1, len(chunks))
         except Exception as e:
+            logger.error("translate | chunk %d failed: %s", i + 1, str(e))
             raise HTTPException(status_code=502, detail=f"Sarvam translation failed: {str(e)}")
 
+    logger.info("translate | completed successfully")
     return {"translated_text": " ".join(translated_chunks)}
 
 
@@ -302,15 +350,19 @@ async def translate_text(data: TranslationRequest):
 @app.post("/tts")
 def generate_audio(data: TTSRequest):
     """Convert text to speech and return an MP3 file."""
+    logger.info("tts | lang=%s speaker=%s chars=%d",
+                data.target_language, data.speaker, len(data.text))
 
     if not data.text.strip():
         raise HTTPException(status_code=400, detail="Input text cannot be empty.")
     if data.target_language not in TTS_LANGUAGES:
+        logger.warning("tts | unsupported language: %s", data.target_language)
         raise HTTPException(
             status_code=400,
             detail=f"Unsupported TTS language '{data.target_language}'. Valid: {sorted(TTS_LANGUAGES)}",
         )
     if data.speaker not in TTS_VOICES:
+        logger.warning("tts | unknown speaker: %s", data.speaker)
         raise HTTPException(
             status_code=400,
             detail=f"Unknown speaker '{data.speaker}'. Valid: {sorted(TTS_VOICES)}",
@@ -318,12 +370,13 @@ def generate_audio(data: TTSRequest):
     if sarvam_tts_client is None:
         raise HTTPException(status_code=503, detail="TTS client not initialized.")
 
-    import tempfile
     filepath = os.path.join(tempfile.gettempdir(), f"audio_{uuid.uuid4().hex}.mp3")
+    chunks   = chunk_text(data.text)
+    logger.info("tts | split into %d chunk(s), output: %s", len(chunks), filepath)
 
     try:
         with open(filepath, "wb") as audio_file:
-            for text_chunk in chunk_text(data.text):
+            for i, text_chunk in enumerate(chunks):
                 try:
                     stream = sarvam_tts_client.text_to_speech.convert_stream(
                         text=text_chunk,
@@ -333,13 +386,17 @@ def generate_audio(data: TTSRequest):
                     )
                     for piece in stream:
                         audio_file.write(piece)
+                    logger.info("tts | chunk %d/%d done", i + 1, len(chunks))
                 except Exception as e:
+                    logger.error("tts | chunk %d failed: %s", i + 1, str(e))
                     raise HTTPException(status_code=502, detail=f"Sarvam TTS failed: {str(e)}")
     except HTTPException:
         raise
     except Exception as e:
+        logger.error("tts | audio generation failed: %s", str(e))
         raise HTTPException(status_code=500, detail=f"Audio generation failed: {str(e)}")
 
+    logger.info("tts | completed successfully → %s", filepath)
     return FileResponse(
         path=filepath,
         media_type="audio/mpeg",

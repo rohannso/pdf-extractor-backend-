@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+pymupdf
+pytesseract
+pillow
+httpx
+langdetect
+sarvamai
+python-dotenv

@@ -7,3 +7,4 @@ httpx
 langdetect
 sarvamai
 python-dotenv
+python-multipart
